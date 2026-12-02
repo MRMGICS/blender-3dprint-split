@@ -1,0 +1,3 @@
+interface:
+  display_name: "Blender 3D 打印分块"
+  short_description: "按打印机尺寸切割超大 STL，支持内侧编号、接缝邻件号和 A4 装配图"

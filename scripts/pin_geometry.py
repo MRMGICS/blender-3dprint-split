@@ -1,0 +1,11 @@
+"""Shared wood dowel dimensions, in millimeters."""
+
+DOWEL_DIAMETER = 8.0
+DOWEL_LENGTH = 49.0
+DIAMETER = 8.22
+DEPTH = 26.0
+PAIR_MIN_DISTANCE = 35.0
+PREFERRED_WALL = 2.0
+MIN_WALL = 1.3
+BETWEEN_BORES = 2.0
+
