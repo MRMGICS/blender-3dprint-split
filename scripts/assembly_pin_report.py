@@ -34,6 +34,47 @@ def separation(seam):
     return float(np.linalg.norm(np.subtract(*points))) if len(points) == 2 else None
 
 
+def _fleet_lines():
+    report_path = os.environ.get("LABEL_REPORT")
+    if not report_path or not Path(report_path).is_file():
+        return []
+    doc = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    machines = doc.get("machines", [])
+    parts = doc.get("parts", [])
+    if not machines or not parts:
+        return []
+    fleet_desc = "、".join(
+        f"{m['name']}（{'×'.join(f'{v:g}' for v in m['xyz'])} mm）"
+        + (f"× {m['count']} 台" if m.get("count") else "")
+        for m in machines
+    )
+    lines = ["## 机型配额与派单建议", "", f"- 配置机群：{fleet_desc}。"]
+    primary = machines[0]
+    secondary = machines[1] if len(machines) > 1 else None
+    p_parts = [p["id"] for p in parts if p["machine"] == primary["name"]]
+    s_parts = [p["id"] for p in parts if secondary and p["machine"] == secondary["name"]]
+    if secondary:
+        lines.append(
+            f"- 切分原则：优先按 {primary['name']}（{primary['xyz'][2]:g} mm 限高）切分；"
+            f"少数再切会导致碎块过小的整块留给 {secondary['name']}（{secondary['xyz'][2]:g} mm 限高）。"
+        )
+        s_list = ids(s_parts) if s_parts else "无"
+        lines.append(f"- {secondary['name']} 专属块（必发往 {secondary['name']}，共 {len(s_parts)} 块）：{s_list}。")
+        lines.append(f"- {primary['name']} 兼容块（{primary['name']} 与 {secondary['name']} 均可打印，共 {len(p_parts)} 块）。")
+        c1, c2 = primary.get("count"), secondary.get("count")
+        if c1 and c2:
+            target_p = min(len(p_parts), round(len(parts) * c1 / (c1 + c2)))
+            overflow = len(p_parts) - target_p
+            lines.append(
+                f"- 按 {c1}:{c2} 机台比例建议派单：{primary['name']} 打印 {target_p} 块兼容块，"
+                f"{secondary['name']} 打印 {len(s_parts) + overflow} 块（含 {len(s_parts)} 块专属块 + {overflow} 块兼容块分流）。"
+            )
+    else:
+        lines.append(f"- 全模共 {len(parts)} 块，均按 {primary['name']} 打印。")
+    lines.append("")
+    return lines
+
+
 def report(data):
     seams = data["contacts"]
     count = Counter(len(c["holes"]) for c in seams)
@@ -63,6 +104,7 @@ def report(data):
         f"共 {len(seams)} 条实际接缝。双销 {count[2]} 条、单销 {count[1]} 条、无销 {count[0]} 条，"
         f"需要 {n} 根木销。", "",
         *unplaced_note,
+        *_fleet_lines(),
         "## 按接缝核对", "",
         "坐标为分块报告的装配坐标，单位 mm。两件共用相同的孔口中心。", "",
         "| 相邻零件 | 法向轴 | 木销数 | 中心 (X, Y, Z) | 中心距或减孔原因 | 孔侧及孔底核验余料 mm |",

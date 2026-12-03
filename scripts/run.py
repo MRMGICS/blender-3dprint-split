@@ -87,15 +87,50 @@ def find_blender(explicit):
 
 
 def machine(value):
-    """Parse a name and three print-axis limits in millimeters."""
-    name, sep, dims = value.partition("=")
+    """Parse a name, three print-axis limits in millimeters, and optional *count."""
+    name, sep, spec = value.partition("=")
+    dims, _, count_raw = spec.partition("*")
     try:
         xyz = [float(d) for d in dims.lower().replace("×", "x").split("x")]
+        count = int(count_raw) if count_raw else None
     except ValueError as err:
-        raise argparse.ArgumentTypeError("Use NAME=250x250x220 (width × depth × height in mm)") from err
-    if not sep or not name.strip() or len(xyz) != 3 or any(not math.isfinite(d) or d <= 0 for d in xyz):
-        raise argparse.ArgumentTypeError("Use NAME=250x250x220 with three positive limits")
-    return {"name": name.strip(), "xyz": xyz}
+        raise argparse.ArgumentTypeError("Use NAME=250x250x220 or NAME=250x250x220*14 (mm)") from err
+    if (not sep or not name.strip() or len(xyz) != 3
+            or any(not math.isfinite(d) or d <= 0 for d in xyz)
+            or (count is not None and count <= 0)):
+        raise argparse.ArgumentTypeError("Use NAME=250x250x220[*COUNT] with positive limits")
+    out = {"name": name.strip(), "xyz": xyz}
+    if count is not None:
+        out["count"] = count
+    return out
+
+
+def fleet_allocation(machines, parts):
+    """Summarize fleet capacity and proportional dispatch across primary/secondary printers."""
+    counts = {}
+    for part in parts:
+        counts[part["machine"]] = counts.get(part["machine"], 0) + 1
+    primary = machines[0]
+    secondary = machines[1] if len(machines) > 1 else None
+    p_parts = counts.get(primary["name"], 0)
+    s_parts = counts.get(secondary["name"], 0) if secondary else 0
+    info = {
+        "fleet": [{"name": m["name"], "xyz": m["xyz"], "count": m.get("count")} for m in machines],
+        "primary_compatible": p_parts,
+        "secondary_required": s_parts,
+        "secondary_required_ids": [p["id"] for p in parts if secondary and p["machine"] == secondary["name"]],
+    }
+    if secondary and primary.get("count") and secondary.get("count"):
+        c1, c2 = primary["count"], secondary["count"]
+        total = len(parts)
+        target_p = min(p_parts, round(total * c1 / (c1 + c2)))
+        overflow = p_parts - target_p
+        info["recommended_dispatch"] = {
+            primary["name"]: target_p,
+            secondary["name"]: s_parts + overflow,
+            "compatible_shifted_to_secondary": overflow,
+        }
+    return info
 
 
 def publish(pairs):
@@ -134,11 +169,11 @@ def execute(args):
             raise ValueError(f"Output already exists: {target}. Choose another --output path.")
 
     blender = find_blender(args.blender)
-    machines = [args.primary] if args.primary else [machine("A1=250x250x220")]
+    machines = [args.primary] if args.primary else [machine("A1=250x250x220*14")]
     if args.secondary:
         machines.append(args.secondary)
     elif not args.primary and not args.primary_only:
-        machines.append(machine("P2S=250x250x245"))
+        machines.append(machine("P2S=250x250x245*16"))
     if len({m["name"] for m in machines}) != len(machines):
         raise ValueError("Use distinct printer names")
     if not math.isfinite(args.explode) or args.explode <= 0:
@@ -158,6 +193,8 @@ def execute(args):
         if not args.stl_only:
             subprocess.run([sys.executable, str(SCRIPTS / "preview.py")], env=env, check=True)
         report = json.loads((work / "parts.json").read_text(encoding="utf-8"))
+        report["verification"]["fleet_allocation"] = fleet_allocation(machines, report["parts"])
+        (work / "parts.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         publish([(work / name, target) for name, target in files])
     print(json.dumps(report["verification"], ensure_ascii=True))
     for _, target in files:
@@ -169,9 +206,9 @@ def main():
     parser.add_argument("input", type=Path, help="Input STL; coordinates are interpreted as millimeters")
     parser.add_argument("--output", type=Path, help="New STL path (default: INPUT-拆解.stl)")
     parser.add_argument("--blender", help="Blender executable path if auto-discovery fails")
-    parser.add_argument("--primary", type=machine, help="Preferred printer as NAME=WIDTHxDEPTHxHEIGHT")
+    parser.add_argument("--primary", type=machine, help="Preferred printer as NAME=WIDTHxDEPTHxHEIGHT[*COUNT]")
     second = parser.add_mutually_exclusive_group()
-    second.add_argument("--secondary", type=machine, help="Second printer as NAME=WIDTHxDEPTHxHEIGHT")
+    second.add_argument("--secondary", type=machine, help="Second printer as NAME=WIDTHxDEPTHxHEIGHT[*COUNT]")
     second.add_argument("--primary-only", action="store_true", help="Disable the default P2S when using the default A1")
     parser.add_argument("--min-part-span", type=float, default=0,
                         help="Preferred minimum longest edge in mm. Smaller pieces are flagged for review.")

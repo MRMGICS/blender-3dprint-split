@@ -11,7 +11,9 @@ work=Path(os.environ['STL_SPLIT_WORK'])
 doc=json.loads((work/'parts.json').read_text(encoding='utf-8'))
 rows=doc['parts']
 primary=doc['machines'][0]['name']
+primary_count=doc['machines'][0].get('count')
 secondary=doc['machines'][1]['name'] if len(doc['machines'])>1 else None
+secondary_count=doc['machines'][1].get('count') if len(doc['machines'])>1 else None
 dt=np.dtype([('normal','<f4',3),('v','<f4',(3,3)),('attr','<u2')])
 with (work/'exploded.stl').open('rb') as f:
     f.seek(84)
@@ -83,10 +85,12 @@ out=Image.new('RGB',(3*W+gap*4,height),'#f8fafc')
 d=ImageDraw.Draw(out)
 d.text((22,14),'模型拆解图' if zh else 'Exploded view',font=font(37,True),fill='#172635')
 count_ps=len(ps_rows)
-legend=(f'{len(rows)} 块  ·  蓝灰色 {primary}（{len(rows)-count_ps} 块）' if zh else
+p_label=f"{primary}（{primary_count}台）" if primary_count else primary
+s_label=f"{secondary}（{secondary_count}台）" if secondary_count else secondary
+legend=(f'{len(rows)} 块  ·  蓝灰色 {p_label}（{len(rows)-count_ps} 块）' if zh else
         f'{len(rows)} parts   |   Blue gray {primary} ({len(rows)-count_ps})')
 if count_ps:
-    legend+=(f'  ·  橙色 {secondary}（{count_ps} 块）' if zh else f'   |   Orange {secondary} ({count_ps})')
+    legend+=(f'  ·  橙色 {s_label}（{count_ps} 块）' if zh else f'   |   Orange {secondary} ({count_ps})')
 d.text((25,66),legend,font=font(22),fill='#30475d')
 label_font=font(19,True)
 for pos, idx in enumerate(choice):
