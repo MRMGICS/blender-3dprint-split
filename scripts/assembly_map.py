@@ -83,12 +83,12 @@ cn=Path(os.environ.get("WINDIR","C:/Windows"))/"Fonts"/"msyhbd.ttc"
 if cn.is_file():
     pdfmetrics.registerFont(TTFont("AssemblyCJK",str(cn),subfontIndex=0))
     heading_font="AssemblyCJK"
-    names=["正面","背面","侧面一","侧面二","正面斜视","背面斜视","背面斜视","正面斜视",
-           "上方","上方","下方","下方"]
+    names=["正面","背面","侧面一","侧面二","正面斜视一","背面斜视一","背面斜视二","正面斜视二",
+           "正面俯视","背面俯视","正面仰视","背面仰视"]
 else:
     heading_font="Helvetica-Bold"
-    names=["Front","Back","Side A","Side B","Front oblique","Rear oblique","Rear oblique","Front oblique",
-           "Top","Top","Bottom","Bottom"]
+    names=["Front","Back","Side A","Side B","Front oblique A","Rear oblique A","Rear oblique B","Front oblique B",
+           "Front top","Rear top","Front bottom","Rear bottom"]
 views=[(name,front+az,el) for name,(az,el) in zip(names,angles)]
 measurements=[]
 for _,az,el in views:

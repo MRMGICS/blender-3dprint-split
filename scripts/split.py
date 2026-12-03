@@ -155,6 +155,34 @@ def components(v, tri, mesh):
     return parts
 
 
+def strip_noise_cavities(v, tri, min_vol=50.0 * SCALE**3, min_span=8.0 * SCALE):
+    """Drop tiny closed inward-facing noise bubbles so they do not trigger extra cuts."""
+    edges, bad, flats = topology(v, tri)
+    if bad or flats:
+        raise ValueError(f"Mesh has {bad} open or misoriented edges and {flats} zero-area triangles")
+    labels = component_labels(edges, len(v))
+    group_ids = labels[tri[:, 0]]
+    keys = np.unique(group_ids)
+    if len(keys) <= 1:
+        return v, tri
+    kept = []
+    dropped = 0
+    for key in keys:
+        faces = tri[group_ids == key]
+        vol = volume(v, faces)
+        span = float(np.ptp(v[np.unique(faces)], axis=0).max())
+        if vol < 0 and abs(vol) < min_vol and span < min_span:
+            dropped += 1
+            continue
+        kept.append(faces)
+    if not dropped or not kept:
+        return v, tri
+    print(f"Filtered {dropped} tiny noise cavity shell(s) (<{min_vol:g} mm^3 and <{min_span:g} mm).", flush=True)
+    combined = np.concatenate(kept, axis=0)
+    used_idx, inverse = np.unique(combined, return_inverse=True)
+    return v[used_idx], inverse.reshape(-1, 3)
+
+
 if "MANIFOLD" not in bpy.types.BooleanModifier.bl_rna.properties["solver"].enum_items.keys():
     raise RuntimeError("This workflow needs Blender 4.5 or later with the Manifold boolean solver")
 bpy.ops.wm.stl_import(filepath=INPUT, use_mesh_validate=True)
@@ -171,8 +199,16 @@ source_dims = (source_hi - source_lo).tolist()
 origin_grid = 50 * SCALE
 ORIGIN = np.rint((source_lo.astype(float) + source_hi) / (2 * origin_grid)) * origin_grid
 local_v = (source_v.astype(float) - ORIGIN).astype(np.float32)
-source_mesh.vertices.foreach_set("co", local_v.ravel())
-source_mesh.update()
+filtered_v, filtered_tri = strip_noise_cavities(local_v, source_tri)
+if len(filtered_tri) != len(source_tri):
+    old_source_mesh = source_mesh
+    source_mesh = make_mesh(filtered_v, filtered_tri, "Filtered source")
+    source.data = source_mesh
+    bpy.data.meshes.remove(old_source_mesh)
+    local_v, source_tri = filtered_v, filtered_tri
+else:
+    source_mesh.vertices.foreach_set("co", local_v.ravel())
+    source_mesh.update()
 root_parts = components(local_v, source_tri, source_mesh)
 source_volume = sum(part.vol for part in root_parts)
 print("Source dimensions (mm):", source_dims, "solid volume (mm^3):", source_volume, flush=True)

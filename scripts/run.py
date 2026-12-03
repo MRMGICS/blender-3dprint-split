@@ -45,10 +45,41 @@ def find_blender(explicit):
                                 continue
                 except OSError:
                     continue
-        root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Blender Foundation"
-        for candidate in sorted(root.glob("Blender */blender.exe"), reverse=True):
-            if candidate.is_file():
-                return str(candidate)
+        for root in (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Blender Foundation",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs",
+            Path(r"C:\Software"),
+            Path(r"D:\Software"),
+            Path("D:/"),
+            Path(r"E:\Software"),
+            Path("E:/"),
+        ):
+            if not str(root) or not root.is_dir():
+                continue
+            for candidate in sorted(root.glob("Blender*/blender.exe"), reverse=True):
+                if candidate.is_file():
+                    return str(candidate)
+        shortcuts = []
+        for base in (
+            Path.home() / "Desktop",
+            Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+            Path(os.environ.get("ProgramData", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs",
+        ):
+            if base.is_dir():
+                shortcuts.extend(sorted(base.rglob("*Blender*.lnk"), reverse=True))
+        if shortcuts:
+            ps = (
+                "$sh = New-Object -ComObject WScript.Shell; "
+                + "; ".join(f"$s=$sh.CreateShortcut('{str(p).replace(chr(39), chr(39)*2)}'); $s.TargetPath" for p in shortcuts[:10])
+            )
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
+            for line in res.stdout.splitlines():
+                target = Path(line.strip())
+                if not target.name:
+                    continue
+                exe = target.with_name("blender.exe") if target.name.lower() == "blender-launcher.exe" else target
+                if exe.name.lower() == "blender.exe" and exe.is_file():
+                    return str(exe)
     mac = Path("/Applications/Blender.app/Contents/MacOS/Blender")
     if mac.is_file():
         return str(mac)

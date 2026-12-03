@@ -369,9 +369,10 @@ def main():
             if solution is not None:
                 break
         if solution is None:
-            print(f"{identifier:03d}: no verified inner patch for the part number",flush=True)
+            reason = "no_inner_wall" if not inside else "insufficient_inner_space"
+            print(f"{identifier:03d}: no verified inner patch for the part number ({reason})",flush=True)
             np.savez(work/f"{identifier:03d}.npz",vertices=v,triangles=faces,anchor=anchor)
-            row.update(label_mode="unplaced",label_height=0,label_arrow=False,
+            row.update(label_mode="unplaced",unplaced_reason=reason,label_height=0,label_arrow=False,
                        label_normal=None,label_center=None,new_faces=len(faces),label_volume_mm3=0)
             result_rows.append(row)
             continue

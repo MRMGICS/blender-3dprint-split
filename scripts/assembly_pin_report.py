@@ -15,7 +15,7 @@ from pin_geometry import (DEPTH, DIAMETER, DOWEL_DIAMETER, DOWEL_LENGTH,
 WORK = Path(os.environ["LABEL_WORK"])
 REASONS = {
     "mouth": "有效接触带放不下孔口和保留边",
-    "depth": "26 mm 孔道内的壳体余料不足",
+    "depth": f"{DEPTH:g} mm 孔道内的壳体余料不足",
     "conflict": "避开其他接缝孔道后，可用孔位不足",
     "spacing": "可用区内放不下满足最小中心距的双销",
 }
@@ -38,14 +38,31 @@ def report(data):
     seams = data["contacts"]
     count = Counter(len(c["holes"]) for c in seams)
     n = 2 * count[2] + count[1]
+    if DOWEL_DIAMETER is not None and DOWEL_LENGTH is not None:
+        bore_line = (
+            f"使用 Ø{DOWEL_DIAMETER:g} × {DOWEL_LENGTH:g} mm 木销。两侧的共轴盲孔均为 "
+            f"Ø{DIAMETER:g} × {DEPTH:g} mm，合拢后两侧合计留 {2*DEPTH-DOWEL_LENGTH:g} mm 轴向余量。"
+        )
+    else:
+        bore_line = (
+            f"两侧的共轴盲孔均为 Ø{DIAMETER:g} × {DEPTH:g} mm"
+            f"（双侧总孔深 {2*DEPTH:g} mm，请按实配木销预留轴向余量）。"
+        )
+    unplaced_note = []
+    labels_path = WORK / "labels.json"
+    if labels_path.is_file():
+        label_rows = json.loads(labels_path.read_text(encoding="utf-8"))
+        unplaced = [f"{r['id']:03d}" for r in label_rows if r.get("label_mode") == "unplaced"]
+        if unplaced:
+            unplaced_note = [f"以下零件因实心或内壁过窄未铸入实体本件号（请打印后人工贴标）：{'、'.join(unplaced)}。", ""]
     text = [
         "# 木销孔验收与装配", "",
-        f"使用 Ø{DOWEL_DIAMETER:g} × {DOWEL_LENGTH:g} mm 木销。两侧的共轴盲孔均为 "
-        f"Ø{DIAMETER:g} × {DEPTH:g} mm，合拢后两侧合计留 {2*DEPTH-DOWEL_LENGTH:g} mm 轴向余量。", "",
+        bore_line, "",
         f"双销优先在接缝长向的 1/3、2/3 处布置，中心距至少 {data['spacing']:g} mm。"
         f"孔侧和孔底优先保留 {PREFERRED_WALL:g} mm 余料，允许局部自动使用至少 {MIN_WALL:g} mm 的余料。", "",
         f"共 {len(seams)} 条实际接缝。双销 {count[2]} 条、单销 {count[1]} 条、无销 {count[0]} 条，"
         f"需要 {n} 根木销。", "",
+        *unplaced_note,
         "## 按接缝核对", "",
         "坐标为分块报告的装配坐标，单位 mm。两件共用相同的孔口中心。", "",
         "| 相邻零件 | 法向轴 | 木销数 | 中心 (X, Y, Z) | 中心距或减孔原因 | 孔侧及孔底核验余料 mm |",
@@ -76,40 +93,46 @@ def diagram(data):
     count = Counter(len(c["holes"]) for c in seams)
     font_path = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "msyh.ttc"
     font = lambda size: ImageFont.truetype(str(font_path), size) if font_path.is_file() else ImageFont.load_default(size=size)
-    cols, cw, ch, margin, head = 4, 300, 197, 24, 108
-    num_rows = max(1, math.ceil(len(seams) / cols))
-    width = cols*cw + margin*2
-    image = Image.new("RGB", (width, num_rows*ch+head+margin), "#f1f5f5")
-    draw = ImageDraw.Draw(image)
-    draw.text((margin, 18), "Wood dowel bores", font=font(34), fill="#182633")
-    subtitle = (f"{len(seams)} joints  /  {count[2]} double, {count[1]} single, {count[0]} without"
-                f"  /  diameter {DIAMETER:g} mm  /  min. center spacing {data['spacing']:g} mm")
-    draw.text((margin, 69), subtitle, font=font(18), fill="#40545f")
-    for i, seam in enumerate(seams):
-        x, y = margin+(i%cols)*cw, head+(i//cols)*ch
-        draw.rounded_rectangle((x, y, x+cw-10, y+ch-10), radius=10, fill="white", outline="#cbd7d8")
-        draw.text((x+12, y+7), name(seam), font=font(20), fill="#182633")
-        span = separation(seam)
-        note = f"{span:.1f} mm" if span is not None else f"{len(seam['holes'])} pin"
-        draw.text((x+cw-22, y+9), note, anchor="ra", font=font(17), fill="#006e67")
-        all_pts = np.concatenate([np.array(rings[0]) for rings in seam["rings"]])
-        lo, hi = all_pts.min(0), all_pts.max(0)
-        scale = min((cw-44)/(hi[0]-lo[0]), (ch-76)/(hi[1]-lo[1]))
+    cols, rows_per_page, cw, ch, margin, head = 4, 8, 300, 197, 24, 108
+    per_page = cols * rows_per_page
+    pages = [seams[i:i + per_page] for i in range(0, max(1, len(seams)), per_page)]
+    total_pages = len(pages)
+    width = cols * cw + margin * 2
+    for page_idx, page_seams in enumerate(pages, 1):
+        num_rows = max(1, math.ceil(len(page_seams) / cols))
+        image = Image.new("RGB", (width, num_rows * ch + head + margin), "#f1f5f5")
+        draw = ImageDraw.Draw(image)
+        title = "木销孔位图" if total_pages == 1 else f"木销孔位图（第 {page_idx}/{total_pages} 页）"
+        draw.text((margin, 18), title, font=font(32), fill="#182633")
+        subtitle = (f"共 {len(seams)} 条接缝  /  双销 {count[2]}、单销 {count[1]}、无销 {count[0]}"
+                    f"  /  孔径 Ø{DIAMETER:g} × 深 {DEPTH:g} mm  /  最小中心距 {data['spacing']:g} mm")
+        draw.text((margin, 69), subtitle, font=font(17), fill="#40545f")
+        for i, seam in enumerate(page_seams):
+            x, y = margin + (i % cols) * cw, head + (i // cols) * ch
+            draw.rounded_rectangle((x, y, x + cw - 10, y + ch - 10), radius=10, fill="white", outline="#cbd7d8")
+            draw.text((x + 12, y + 7), name(seam), font=font(20), fill="#182633")
+            span = separation(seam)
+            note = f"{span:.1f} mm" if span is not None else f"{len(seam['holes'])} 孔"
+            draw.text((x + cw - 22, y + 9), note, anchor="ra", font=font(17), fill="#006e67")
+            all_pts = np.concatenate([np.array(rings[0]) for rings in seam["rings"]])
+            lo, hi = all_pts.min(0), all_pts.max(0)
+            scale = min((cw - 44) / max(hi[0] - lo[0], 1e-6), (ch - 76) / max(hi[1] - lo[1], 1e-6))
 
-        def project(uv):
-            return (np.asarray(uv)-(lo+hi)/2) * [scale,-scale] + [x+(cw-10)/2,y+102]
+            def project(uv):
+                return (np.asarray(uv) - (lo + hi) / 2) * [scale, -scale] + [x + (cw - 10) / 2, y + 102]
 
-        for rings in seam["rings"]:
-            for k, ring in enumerate(rings):
-                pixels = [tuple(p) for p in project(ring)]
-                draw.polygon(pixels, fill="#dce4e5" if k == 0 else "white", outline="#8c9ea3")
-        tangents = [k for k in range(3) if k != seam["axis"]]
-        for hole in seam["holes"]:
-            a,b = project(np.array(hole["center"])[tangents])
-            r = max(3.5, DIAMETER/2 * scale)
-            draw.ellipse((a-r,b-r,a+r,b+r), fill="#006e67", outline="white")
-        draw.text((x+12,y+ch-36), f"normal {'XYZ'[seam['axis']]}", fill="#40545f", font=font(15))
-    image.save(WORK / "pin-map.png", optimize=True)
+            for rings in seam["rings"]:
+                for k, ring in enumerate(rings):
+                    pixels = [tuple(p) for p in project(ring)]
+                    draw.polygon(pixels, fill="#dce4e5" if k == 0 else "white", outline="#8c9ea3")
+            tangents = [k for k in range(3) if k != seam["axis"]]
+            for hole in seam["holes"]:
+                a, b = project(np.array(hole["center"])[tangents])
+                r = max(3.5, DIAMETER / 2 * scale)
+                draw.ellipse((a - r, b - r, a + r, b + r), fill="#006e67", outline="white")
+            draw.text((x + 12, y + ch - 36), f"法向 {'XYZ'[seam['axis']]}", fill="#40545f", font=font(15))
+        out_name = "pin-map.png" if total_pages == 1 else f"pin-map-{page_idx}.png"
+        image.save(WORK / out_name, optimize=True)
 
 
 data = json.loads((WORK / "pin-results.json").read_text(encoding="utf-8"))
