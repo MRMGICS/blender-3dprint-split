@@ -5,12 +5,20 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 from run import find_blender, publish, SCRIPTS
 from pin_geometry import DEPTH, DIAMETER, MIN_WALL, PAIR_MIN_DISTANCE
+
+
+def parse_model_name(value):
+    cleaned = value.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{1,8}", cleaned):
+        raise argparse.ArgumentTypeError("Use 1-8 ASCII letters, digits, '-' or '_' (e.g. NSGZ, TYQKL)")
+    return cleaned
 
 
 def parse_dowel_size(value):
@@ -85,6 +93,8 @@ def assembly(args):
         if args.dowel_size is not None:
             env["LABEL_DOWEL_DIAMETER"]=str(args.dowel_size[0])
             env["LABEL_DOWEL_LENGTH"]=str(args.dowel_size[1])
+        if args.model_name:
+            env["LABEL_MODEL_NAME"]=args.model_name
         if font:
             env["LABEL_FONT"]=str(existing(font))
         if original:
@@ -124,6 +134,8 @@ def assembly(args):
             else:
                 run("assembly_labels.py",True)
                 run("assembly_neighbors.py",True)
+                if args.model_name:
+                    run("assembly_model_marks.py",True)
             if pins:
                 run("assembly_pin_sites.py")
                 run("assembly_pins.py",True)
@@ -189,13 +201,15 @@ def main():
     p.add_argument("--blender")
     p.add_argument("--font",type=Path,help="Optional bold TrueType font")
     p.add_argument("--front-azimuth",type=float,default=225,help="Camera azimuth for the model's front side (degrees)")
+    p.add_argument("--model-name",type=parse_model_name,
+                   help="Optional 1-8 char ASCII/pinyin model code embossed on inner walls and shown on maps (e.g. NSGZ)")
     p.add_argument("--large-part-mm",type=float,default=137,help="Longest edge threshold for seam labels (mm)")
     p.add_argument("--allow-unplaced",action="store_true",help="Accepted for compatibility (unplaced solid/narrow parts now publish with warnings by default)")
     p.add_argument("--strict-labels",action="store_true",help="Abort instead of publishing if any part lacks a safe inner number")
     p.add_argument("--report",action="store_true",help="Also output the actual labels and measured seam adjacency as JSON")
     args=p.parse_args()
-    if args.numbered and (not args.labels or args.source or args.map_only or args.no_wood_dowels):
-        p.error("--numbered requires --labels and uses the wood dowel retrofit mode")
+    if args.numbered and (not args.labels or args.source or args.map_only or args.no_wood_dowels or args.model_name):
+        p.error("--numbered requires --labels and uses the wood dowel retrofit mode (without --model-name)")
     if args.labels and not args.numbered:
         p.error("--labels requires --numbered")
     if not args.map_only and not (args.numbered or args.source):

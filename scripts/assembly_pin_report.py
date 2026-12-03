@@ -13,6 +13,7 @@ from pin_geometry import (DEPTH, DIAMETER, DOWEL_DIAMETER, DOWEL_LENGTH,
                           MIN_WALL, PREFERRED_WALL)
 
 WORK = Path(os.environ["LABEL_WORK"])
+MODEL_NAME = os.environ.get("LABEL_MODEL_NAME", "").strip()
 REASONS = {
     "mouth": "有效接触带放不下孔口和保留边",
     "depth": f"{DEPTH:g} mm 孔道内的壳体余料不足",
@@ -90,20 +91,30 @@ def report(data):
             f"（双侧总孔深 {2*DEPTH:g} mm，请按实配木销预留轴向余量）。"
         )
     unplaced_note = []
+    model_note = []
     labels_path = WORK / "labels.json"
     if labels_path.is_file():
         label_rows = json.loads(labels_path.read_text(encoding="utf-8"))
         unplaced = [f"{r['id']:03d}" for r in label_rows if r.get("label_mode") == "unplaced"]
         if unplaced:
             unplaced_note = [f"以下零件因实心或内壁过窄未铸入实体本件号（请打印后人工贴标）：{'、'.join(unplaced)}。", ""]
+        if MODEL_NAME and any("model_mark" in r for r in label_rows):
+            stamped = [r for r in label_rows if r.get("model_mark")]
+            skipped = [f"{r['id']:03d}" for r in label_rows if not r.get("model_mark")]
+            line = f"内壁模型代号 `{MODEL_NAME}` 已铸入 {len(stamped)}/{len(label_rows)} 件"
+            if skipped:
+                line += f"（以下实心/窄壁零件已跳过：{'、'.join(skipped)}）"
+            model_note = [line + "。", ""]
+    heading = f"# 木销孔验收与装配｜{MODEL_NAME}" if MODEL_NAME else "# 木销孔验收与装配"
     text = [
-        "# 木销孔验收与装配", "",
+        heading, "",
         bore_line, "",
         f"双销优先在接缝长向的 1/3、2/3 处布置，中心距至少 {data['spacing']:g} mm。"
         f"孔侧和孔底优先保留 {PREFERRED_WALL:g} mm 余料，允许局部自动使用至少 {MIN_WALL:g} mm 的余料。", "",
         f"共 {len(seams)} 条实际接缝。双销 {count[2]} 条、单销 {count[1]} 条、无销 {count[0]} 条，"
         f"需要 {n} 根木销。", "",
         *unplaced_note,
+        *model_note,
         *_fleet_lines(),
         "## 按接缝核对", "",
         "坐标为分块报告的装配坐标，单位 mm。两件共用相同的孔口中心。", "",
@@ -144,7 +155,8 @@ def diagram(data):
         num_rows = max(1, math.ceil(len(page_seams) / cols))
         image = Image.new("RGB", (width, num_rows * ch + head + margin), "#f1f5f5")
         draw = ImageDraw.Draw(image)
-        title = "木销孔位图" if total_pages == 1 else f"木销孔位图（第 {page_idx}/{total_pages} 页）"
+        base_title = f"木销孔位图｜{MODEL_NAME}" if MODEL_NAME else "木销孔位图"
+        title = base_title if total_pages == 1 else f"{base_title}（第 {page_idx}/{total_pages} 页）"
         draw.text((margin, 18), title, font=font(32), fill="#182633")
         subtitle = (f"共 {len(seams)} 条接缝  /  双销 {count[2]}、单销 {count[1]}、无销 {count[0]}"
                     f"  /  孔径 Ø{DIAMETER:g} × 深 {DEPTH:g} mm  /  最小中心距 {data['spacing']:g} mm")

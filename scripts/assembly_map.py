@@ -252,13 +252,15 @@ def draw_panel(c,j,ids,xx,yy,width,height,observed):
 
 W,H=landscape(A4)
 XM=YM=8*mm
+MODEL_NAME=os.environ.get("LABEL_MODEL_NAME","").strip()
+HEAD=20 if MODEL_NAME else 0
 
 
 def page_shapes(n):
     shapes=[]
     for columns in range(1,n+1):
         lines=math.ceil(n/columns)
-        w,h=(W-2*XM)/columns,(H-2*YM)/lines
+        w,h=(W-2*XM)/columns,(H-2*YM-HEAD)/lines
         if w>=180 and h>=155:
             # Favor the layout that leaves the largest usable square for each model.
             shapes.append((min(w-80,h-34),columns,lines))
@@ -267,12 +269,12 @@ def page_shapes(n):
 
 def draw_views(c,assigned,shape,observed):
     _,columns,lines=shape
-    w,h=(W-2*XM)/columns,(H-2*YM)/lines
+    w,h=(W-2*XM)/columns,(H-2*YM-HEAD)/lines
     for i,(j,ids) in enumerate(assigned):
         line,col=divmod(i,columns)
         in_row=min(columns,len(assigned)-line*columns)
         x=XM+(col+(columns-in_row)/2)*w
-        y=H-YM-(line+1)*h
+        y=H-YM-HEAD-(line+1)*h
         if not draw_panel(c,j,ids,x,y,w,h,observed):
             return False
         c.setStrokeGray(.84)
@@ -287,12 +289,12 @@ def draw_views(c,assigned,shape,observed):
 def draw_details(c,observed):
     columns=min(6,max(1,math.ceil(math.sqrt(len(missing)*W/H))))
     lines=math.ceil(len(missing)/columns)
-    w,h=(W-2*XM)/columns,(H-2*YM)/lines
+    w,h=(W-2*XM)/columns,(H-2*YM-HEAD)/lines
     if h<83:
         raise ValueError("Too many hidden parts for a readable detail sheet, choose additional views manually")
     for i,pid in enumerate(missing):
         x=XM+(i%columns)*w
-        y=H-YM-(i//columns+1)*h
+        y=H-YM-HEAD-(i//columns+1)*h
         j=int(np.argmax(visibility[:,pid-1]))
         _,az,el=views[j]
         keep=part_ids==pid
@@ -305,14 +307,34 @@ def draw_details(c,observed):
         observed.append(pid)
 
 
+def draw_header(c,page_no,total_pages):
+    if not MODEL_NAME:
+        return
+    c.setFont(heading_font,12.5)
+    c.setFillGray(.1)
+    label=f"模型代号：{MODEL_NAME}" if heading_font=="AssemblyCJK" else f"Model: {MODEL_NAME}"
+    c.drawString(XM,H-YM-13,label)
+    if total_pages>1:
+        page_label=f"第 {page_no}/{total_pages} 页" if heading_font=="AssemblyCJK" else f"Page {page_no}/{total_pages}"
+        c.drawRightString(W-XM,H-YM-13,page_label)
+    c.setStrokeGray(.82)
+    c.setLineWidth(.5)
+    c.line(XM,H-YM-HEAD+3,W-XM,H-YM-HEAD+3)
+
+
 def render_pages(output,pages,shapes):
     c=Canvas(str(output),pagesize=(W,H),pageCompression=1)
     observed=[]
+    total_pages=len(pages)+(1 if len(missing) else 0)
+    page_no=1
     for assigned,shape in zip(pages,shapes):
+        draw_header(c,page_no,total_pages)
         if not draw_views(c,assigned,shape,observed):
             return False
         c.showPage()
+        page_no+=1
     if len(missing):
+        draw_header(c,page_no,total_pages)
         draw_details(c,observed)
         c.showPage()
     c.save()
@@ -353,7 +375,13 @@ if not choose_layout():
 from pypdfium2 import PdfDocument
 reader=PdfReader(pdf)
 assert 1<=len(reader.pages)<=2
-nums=re.findall(r"(?<!\d)\d{3,}(?!\d)"," ".join(p.extract_text() for p in reader.pages))
+page_texts=[]
+for p in reader.pages:
+    txt=p.extract_text()
+    if MODEL_NAME:
+        txt=txt.replace(f"模型代号：{MODEL_NAME}","").replace(f"Model: {MODEL_NAME}","")
+    page_texts.append(txt)
+nums=re.findall(r"(?<!\d)\d{3,}(?!\d)"," ".join(page_texts))
 assert Counter(nums)==Counter(f"{i:03d}" for i in range(1,count+1))
 proof=PdfDocument(pdf)
 for idx in range(len(proof)):

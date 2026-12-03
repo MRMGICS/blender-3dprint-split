@@ -114,7 +114,7 @@ def cross2(a,b):
 
 
 def planar_glyph(identifier):
-    font_curve.body = f"{identifier:03d}"
+    font_curve.body = identifier if isinstance(identifier, str) else f"{identifier:03d}"
     depsgraph = bpy.context.evaluated_depsgraph_get()
     mesh = bpy.data.meshes.new_from_object(font_obj.evaluated_get(depsgraph))
     bm = bmesh.new()

@@ -83,7 +83,7 @@ class Parts:
             self.shells[key] = bvh(p, f[shell_faces])
         return self.shells[key]
 
-    def permits(self, contact, p, wall, segments=24):
+    def permits(self, contact, p, wall, segments=64):
         axis = contact["axis"]
         for pid, direction in directions(contact).items():
             shell = self.shell(pid, axis, contact["cut"])
@@ -128,12 +128,11 @@ def sample_sites(parts, contact, path, spacing):
         if site[3] != MIN_WALL:
             continue
         for wall in (PREFERRED_WALL, 1.8, 1.6, 1.45):
-            if parts.permits(contact, np.array(site[:3]), wall, segments=32):
+            if parts.permits(contact, np.array(site[:3]), wall, segments=64):
                 site[3] = wall
                 break
     candidates = np.array(list(sites.values())).reshape(-1, 5)
-    # A 64-sided probe checks every shortlisted location later. The coarser
-    # circumscribed probes here enclose the same circular envelope.
+    # Site scan, promotion, and final check all use the same 64-sided enclosing probe.
     assert all(abs(site[4] - site[:3][tangents] @ axis) < 1e-8 for site in candidates)
     return candidates
 
