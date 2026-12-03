@@ -9,6 +9,7 @@ import numpy as np
 from collections import Counter
 from itertools import permutations
 from pathlib import Path
+from mathutils.bvhtree import BVHTree
 
 T0 = time.monotonic()
 WORK = Path(os.environ["STL_SPLIT_WORK"])
@@ -60,7 +61,7 @@ def volume(v, tri):
 
 
 class Part:
-    def __init__(self, v, tri, vol=None, mesh=None):
+    def __init__(self, v, tri, vol=None, mesh=None, clip_lo=None, clip_hi=None, isolated=True):
         self.v = v
         self.tri = tri
         self.lo, self.hi = bounds(v)
@@ -68,6 +69,9 @@ class Part:
         self.vol = volume(v, tri) if vol is None else vol
         self.mesh = mesh
         self.cavities = []
+        self.clip_lo = clip_lo
+        self.clip_hi = clip_hi
+        self.isolated = isolated
 
     def machine(self):
         dims = np.sort(self.dims)
@@ -210,6 +214,13 @@ else:
     source_mesh.vertices.foreach_set("co", local_v.ravel())
     source_mesh.update()
 root_parts = components(local_v, source_tri, source_mesh)
+local_lo, local_hi = bounds(local_v)
+base_lo = local_lo.astype(float) - 15 * SCALE
+base_hi = local_hi.astype(float) + 15 * SCALE
+for p in root_parts:
+    p.clip_lo = base_lo.copy()
+    p.clip_hi = base_hi.copy()
+    p.isolated = (len(root_parts) == 1)
 source_volume = sum(part.vol for part in root_parts)
 print("Source dimensions (mm):", source_dims, "solid volume (mm^3):", source_volume, flush=True)
 
@@ -224,12 +235,7 @@ box_faces = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
              (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
 
 
-def clip(part, axis, plane, upper):
-    lo, hi = part.lo.astype(float) - 15 * SCALE, part.hi.astype(float) + 15 * SCALE
-    if upper:
-        lo[axis] = plane
-    else:
-        hi[axis] = plane
+def _set_cutter_box(lo, hi):
     x0, y0, z0 = lo
     x1, y1, z1 = hi
     verts = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
@@ -240,9 +246,46 @@ def clip(part, axis, plane, upper):
     cutter.data = box
     if old_box is not None:
         bpy.data.meshes.remove(old_box)
-    if part.mesh is None:
-        part.mesh = make_mesh(part.v, part.tri)
-    source.data = part.mesh
+
+
+def _point_inside_bvh(bvh, point):
+    direction = (1.0, 0.37139067, 0.1931245)
+    origin = tuple(float(x) for x in point)
+    hits = 0
+    while True:
+        loc, _, _, _ = bvh.ray_cast(origin, direction)
+        if loc is None:
+            return (hits % 2) == 1
+        hits += 1
+        origin = (loc[0] + direction[0] * 1e-3,
+                  loc[1] + direction[1] * 1e-3,
+                  loc[2] + direction[2] * 1e-3)
+
+
+def _chunk_belongs_to_part(chunk, part, child_lo, child_hi):
+    tol = 0.05 * SCALE
+    if np.any(chunk.hi < part.lo - tol) or np.any(chunk.lo > part.hi + tol):
+        return False
+    bvh = getattr(part, "_bvh", None)
+    if bvh is None:
+        bvh = BVHTree.FromPolygons(part.v.tolist(), part.tri.tolist(), all_triangles=True)
+        part._bvh = bvh
+    centers = chunk.v[chunk.tri].mean(axis=1)
+    cap_tol = 1e-2 * SCALE
+    on_cap = np.zeros(len(centers), dtype=bool)
+    for ax in range(3):
+        on_cap |= (np.abs(centers[:, ax] - child_lo[ax]) < cap_tol) | (np.abs(centers[:, ax] - child_hi[ax]) < cap_tol)
+    non_cap = centers[~on_cap]
+    if len(non_cap):
+        idx = np.linspace(0, len(non_cap) - 1, min(32, len(non_cap)), dtype=int)
+        dists = [bvh.find_nearest(tuple(float(x) for x in pt))[3] for pt in non_cap[idx]]
+        return float(np.median(dists)) < tol
+    return _point_inside_bvh(bvh, (chunk.lo + chunk.hi) * 0.5)
+
+
+def _run_boolean_clip(mesh_data, lo, hi):
+    _set_cutter_box(lo, hi)
+    source.data = mesh_data
     depsgraph = bpy.context.evaluated_depsgraph_get()
     obj = source.evaluated_get(depsgraph)
     mesh = obj.to_mesh()
@@ -252,6 +295,62 @@ def clip(part, axis, plane, upper):
     if len(tri) == 0:
         return []
     return components(v, tri, None)
+
+
+def clip(part, axis, plane, upper, from_source=False):
+    child_lo = part.clip_lo.copy()
+    child_hi = part.clip_hi.copy()
+    if upper:
+        child_lo[axis] = max(child_lo[axis], plane)
+    else:
+        child_hi[axis] = min(child_hi[axis], plane)
+    if not from_source:
+        lo, hi = part.lo.astype(float) - 15 * SCALE, part.hi.astype(float) + 15 * SCALE
+        if upper:
+            lo[axis] = plane
+        else:
+            hi[axis] = plane
+        if part.mesh is None:
+            part.mesh = make_mesh(part.v, part.tri)
+        try:
+            chunks = _run_boolean_clip(part.mesh, lo, hi)
+            now_isolated = part.isolated and len(chunks) == 1
+            for c in chunks:
+                c.clip_lo = child_lo.copy()
+                c.clip_hi = child_hi.copy()
+                c.isolated = now_isolated
+            return chunks
+        except ValueError:
+            pass
+    stats["source_fallback"] += 1
+    raw_chunks = _run_boolean_clip(source_mesh, child_lo, child_hi)
+    if part.isolated:
+        matched = raw_chunks
+        now_isolated = len(raw_chunks) == 1
+    else:
+        matched = [c for c in raw_chunks if _chunk_belongs_to_part(c, part, child_lo, child_hi)]
+        now_isolated = len(raw_chunks) == 1 and len(matched) == 1
+    for c in matched:
+        c.clip_lo = child_lo.copy()
+        c.clip_hi = child_hi.copy()
+        c.isolated = now_isolated
+    return matched
+
+
+def clip_pair(part, axis, plane):
+    chunks = clip(part, axis, plane, False) + clip(part, axis, plane, True)
+    if len(chunks) < 2:
+        return chunks, False
+    delta = abs(sum(x.vol for x in chunks) - part.vol)
+    tol = max(.001 * SCALE**3, part.vol * 0.000025)
+    if delta > tol:
+        chunks = clip(part, axis, plane, False, from_source=True) + clip(part, axis, plane, True, from_source=True)
+        if len(chunks) < 2:
+            return chunks, False
+        delta = abs(sum(x.vol for x in chunks) - part.vol)
+        if delta > tol:
+            raise ValueError(f"Cut volume drift {delta:.2f} mm^3")
+    return chunks, True
 
 
 def approx_boxes(dims):
@@ -318,12 +417,9 @@ def cut_part(part):
             continue
         seen.append((axis, point))
         try:
-            chunks = clip(part, axis, point, False) + clip(part, axis, point, True)
-            if len(chunks) < 2:
+            chunks, ok = clip_pair(part, axis, point)
+            if not ok:
                 continue
-            delta = abs(sum(x.vol for x in chunks)-part.vol)
-            if delta > max(.001*SCALE**3, part.vol*0.000025):
-                raise ValueError(f"Cut volume drift {delta:.2f} mm^3")
         except ValueError as err:
             stats["retry"] += 1
             if stats["retry"] < 15:
@@ -340,9 +436,10 @@ def cut_part(part):
     if best is None:
         raise ValueError(f"No valid cut for {part.dims}, {part.lo}, {part.hi}")
     stats["cuts"] += 1
-    if part.mesh != source_mesh:
+    if part.mesh is not None and part.mesh != source_mesh:
         source.data = source_mesh
         bpy.data.meshes.remove(part.mesh)
+    part._bvh = None
     _, chunks, axis, point = best
     if stats["cuts"] % 10 == 0:
         print(f"{stats['cuts']} cuts, {stats['boolean']} booleans, {time.monotonic()-T0:.1f}s", flush=True)
@@ -363,10 +460,8 @@ while pending:
                 plane = float(lo[axis]+(hi[axis]-lo[axis])*fraction)
                 plane = round(plane / SCALE, 2) * SCALE
                 try:
-                    pieces = clip(part, axis, plane, False) + clip(part, axis, plane, True)
-                    if len(pieces) < 2 or sum(len(p.cavities) for p in pieces) >= len(part.cavities):
-                        continue
-                    if abs(sum(p.vol for p in pieces)-part.vol) > max(.001*SCALE**3, part.vol*0.000025):
+                    pieces, ok = clip_pair(part, axis, plane)
+                    if not ok or sum(len(p.cavities) for p in pieces) >= len(part.cavities):
                         continue
                     score = (sum(p.small() for p in pieces), len(pieces), -min(p.vol for p in pieces), axis != 2)
                     choices.append((score, pieces, axis, plane))
@@ -377,9 +472,10 @@ while pending:
         _, pieces, axis, plane = min(choices, key=lambda item:item[0])
         print("Enclosed cavity opened at cut", AXES[axis], plane, [p.vol for p in pieces], flush=True)
         stats["cavity_cuts"] += 1
-        if part.mesh != source_mesh:
+        if part.mesh is not None and part.mesh != source_mesh:
             source.data = source_mesh
             bpy.data.meshes.remove(part.mesh)
+        part._bvh = None
         pending.extend(pieces)
     else:
         leaves.append(part)

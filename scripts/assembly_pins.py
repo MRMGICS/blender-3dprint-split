@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 
+import bmesh
 import bpy
 import numpy as np
 from mathutils import Vector
@@ -26,10 +27,10 @@ MIN_PATH_GAP = DIAMETER + BETWEEN_BORES + .025
 EPS = .008
 
 
-def cylinder(center, direction, radius, start, end, segments, enclosing=False):
+def cylinder(center, direction, radius, start, end, segments, enclosing=False, phase=0.0):
     axis = int(np.argmax(np.abs(direction)))
     tangents = [i for i in range(3) if i != axis]
-    angles = np.arange(segments) * (2 * math.pi / segments)
+    angles = np.arange(segments) * (2 * math.pi / segments) + phase
     if enclosing:
         radius /= math.cos(math.pi / segments)
     ring = np.zeros((segments, 3))
@@ -235,44 +236,95 @@ def volume(v, f):
     return np.einsum("ij,ij->", p[:, 0], np.cross(p[:, 1], p[:, 2])) / 6
 
 
+def _has_zero_area(v, f):
+    pts = v[f].astype(float)
+    norms = np.linalg.norm(np.cross(pts[:, 1] - pts[:, 0], pts[:, 2] - pts[:, 0]), axis=1)
+    return bool(np.any(norms <= 0))
+
+
+def _mesh_is_manifold(v, f):
+    bm = bmesh.new()
+    try:
+        verts = [bm.verts.new(co) for co in v.tolist()]
+        for ids in f:
+            bm.faces.new([verts[i] for i in ids])
+        return (all(e.is_manifold and e.is_contiguous for e in bm.edges)
+                and all(p.is_manifold for p in bm.verts))
+    except ValueError:
+        return False
+    finally:
+        bm.free()
+
+
 def machine_part(pid, source, bores):
     v, f, anchor, offset = source
     if not bores:
         return len(f)
-    obj = mesh_object(f"Part {pid:03d}", v, f)
-    vertices, faces = [], []
-    start = 0
-    for world, direction in bores:
-        points, triangles = cylinder(world - offset, direction, RADIUS, -.5, DEPTH, SEGMENTS)
-        vertices.append(points)
-        faces.append(triangles + start)
-        start += len(points)
-    tool = mesh_object("Dowel cutters", np.vstack(vertices), np.vstack(faces))
-    bpy.context.view_layer.objects.active = obj
-    mod = obj.modifiers.new("Wood dowel bores", "BOOLEAN")
-    mod.operation = "DIFFERENCE"
-    mod.solver = "MANIFOLD"
-    mod.object = tool
-    bpy.ops.object.modifier_apply(modifier=mod.name)
-    after_v, after_f = mesh_arrays(obj.data)
     theoretical = len(bores) * DEPTH * RADIUS**2 * (SEGMENTS / 2) * math.sin(2*math.pi/SEGMENTS)
-    assert abs(volume(v, f) - volume(after_v, after_f) - theoretical) < max(.2, .05*len(bores)), pid
-    assert np.allclose([v.min(0), v.max(0)], [after_v.min(0), after_v.max(0)], atol=.0001, rtol=0), pid
-    wall = bvh(after_v, after_f)
-    for world, direction in bores:
-        p = world - offset
-        probe = cylinder(p, direction, RADIUS - .015, -.05, DEPTH - .01, SEGMENTS, enclosing=True)
-        assert not wall.overlap(bvh(*probe)), (pid, "obstructed bore", world)
-        direction_v = Vector(direction)
-        _, normal, _, distance = wall.ray_cast(Vector(p - .06*direction), direction_v, DEPTH + .1)
-        assert distance is not None and abs(distance - DEPTH - .06) < .006, (pid, "bore depth", distance)
-        assert normal.dot(direction_v) < -.999, (pid, "bore bottom")
-    np.savez_compressed(WORK / f"{pid:03d}.npz", vertices=after_v, triangles=after_f, anchor=anchor)
-    for item in (obj, tool):
-        mesh = item.data
-        bpy.data.objects.remove(item, do_unlink=True)
-        bpy.data.meshes.remove(mesh)
-    return len(after_f)
+    vol_before = volume(v, f)
+    vol_tol = max(.2, .05*len(bores))
+    bounds_before = np.array([v.min(0), v.max(0)])
+    phases = (0.0, 0.37 * (2 * math.pi / SEGMENTS), 0.71 * (2 * math.pi / SEGMENTS))
+    for attempt, phase in enumerate(phases):
+        obj = mesh_object(f"Part {pid:03d}", v, f)
+        vertices, faces = [], []
+        start = 0
+        for world, direction in bores:
+            points, triangles = cylinder(world - offset, direction, RADIUS, -.5, DEPTH, SEGMENTS, phase=phase)
+            vertices.append(points)
+            faces.append(triangles + start)
+            start += len(points)
+        tool = mesh_object("Dowel cutters", np.vstack(vertices), np.vstack(faces))
+        bpy.context.view_layer.objects.active = obj
+        mod = obj.modifiers.new("Wood dowel bores", "BOOLEAN")
+        mod.operation = "DIFFERENCE"
+        mod.solver = "MANIFOLD"
+        mod.object = tool
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        after_v, after_f = mesh_arrays(obj.data)
+        cleaned = False
+        if _has_zero_area(after_v, after_f):
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(obj.data)
+                bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6)
+                bmesh.ops.triangulate(bm, faces=bm.faces, quad_method="BEAUTY", ngon_method="BEAUTY")
+                bm.normal_update()
+                bm.to_mesh(obj.data)
+                obj.data.update()
+            finally:
+                bm.free()
+            after_v, after_f = mesh_arrays(obj.data)
+            cleaned = True
+        ok = (not _has_zero_area(after_v, after_f)
+              and abs(vol_before - volume(after_v, after_f) - theoretical) < vol_tol
+              and np.allclose(bounds_before, [after_v.min(0), after_v.max(0)], atol=.0001, rtol=0)
+              and (not cleaned or _mesh_is_manifold(after_v, after_f)))
+        if ok or attempt == len(phases) - 1:
+            assert not _has_zero_area(after_v, after_f), (pid, "zero area")
+            assert abs(vol_before - volume(after_v, after_f) - theoretical) < vol_tol, pid
+            assert np.allclose(bounds_before, [after_v.min(0), after_v.max(0)], atol=.0001, rtol=0), pid
+            if cleaned:
+                assert _mesh_is_manifold(after_v, after_f), (pid, "non-manifold after cleanup")
+            wall = bvh(after_v, after_f)
+            for world, direction in bores:
+                p = world - offset
+                probe = cylinder(p, direction, RADIUS - .015, -.05, DEPTH - .01, SEGMENTS, enclosing=True)
+                assert not wall.overlap(bvh(*probe)), (pid, "obstructed bore", world)
+                direction_v = Vector(direction)
+                _, normal, _, distance = wall.ray_cast(Vector(p - .06*direction), direction_v, DEPTH + .1)
+                assert distance is not None and abs(distance - DEPTH - .06) < .006, (pid, "bore depth", distance)
+                assert normal.dot(direction_v) < -.999, (pid, "bore bottom")
+            np.savez_compressed(WORK / f"{pid:03d}.npz", vertices=after_v, triangles=after_f, anchor=anchor)
+            for item in (obj, tool):
+                mesh = item.data
+                bpy.data.objects.remove(item, do_unlink=True)
+                bpy.data.meshes.remove(mesh)
+            return len(after_f)
+        for item in (obj, tool):
+            mesh = item.data
+            bpy.data.objects.remove(item, do_unlink=True)
+            bpy.data.meshes.remove(mesh)
 
 
 def build_sequence(rows, contacts):
