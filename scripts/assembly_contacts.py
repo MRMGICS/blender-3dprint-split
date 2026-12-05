@@ -38,18 +38,28 @@ if i!=len(raw):
     raise ValueError("Split STL and report have different total facet counts")
 pairs=[]
 pin_contacts=[]
+seam_slices={}
+seam_contacts=[]
 plan_pins=os.environ.get("LABEL_WOOD_DOWELS")=="1"
-for (ax,_),faces in caps.items():
+
+
+def _to_rings(geom):
+    polygons=[g for g in shapely.get_parts(geom) if g.geom_type=="Polygon" and g.area>1e-4]
+    return [[list(g.exterior.coords),*[list(r.coords) for r in g.interiors]] for g in polygons]
+
+
+for (ax,plane_key),faces in caps.items():
+    slice_key=f"{ax}:{plane_key:.2f}"
+    slice_geom=shapely.union_all([g for _,_,_,g in faces],grid_size=.002)
+    seam_slices[slice_key]=_to_rings(slice_geom)
     for (a,sa,pa,ga),(b,sb,pb,gb) in combinations(faces,2):
         if sa==sb or abs(pa-pb)>.002:
             continue
         shared=ga.intersection(gb,grid_size=.002)
         area=shared.area
         if plan_pins and area>0.01:
-            polygons=[g for g in shapely.get_parts(shared) if g.geom_type=="Polygon"]
             pin_contacts.append(dict(a=a,b=b,axis=ax,cut=(pa+pb)/2,sign_a=sa,area=area,
-                                     rings=[[list(g.exterior.coords),*[list(r.coords) for r in g.interiors]]
-                                            for g in polygons]))
+                                     rings=_to_rings(shared)))
         if area < 40:
             continue
         shapes=[shared] if shared.geom_type=="Polygon" else [g for g in shared.geoms if g.geom_type=="Polygon"]
@@ -57,10 +67,15 @@ for (ax,_),faces in caps.items():
         center = np.array(major.centroid.coords[0])
         hull=np.array(major.convex_hull.exterior.coords)
         length=np.ptp(hull,axis=0)
-        pairs.append(dict(a=a,b=b,axis=ax,cut=(pa+pb)/2,sign_a=sa,area=round(area,2),center=center.tolist(),
+        cut_val=(pa+pb)/2
+        pairs.append(dict(a=a,b=b,axis=ax,cut=cut_val,sign_a=sa,area=round(area,2),center=center.tolist(),
                           hull=hull.tolist(),long=float(max(length))))
+        seam_contacts.append(dict(a=a,b=b,axis=ax,cut=cut_val,sign_a=sa,area=round(area,2),
+                                  slice_key=slice_key,rings=_to_rings(shared)))
 pairs.sort(key=lambda p:(p["a"],p["b"],p["axis"]))
+seam_contacts.sort(key=lambda p:(p["a"],p["b"],p["axis"],p["cut"]))
 (work/"contacts.json").write_text(json.dumps(pairs,indent=1),encoding="utf-8")
+(work/"seam-geometry.json").write_text(json.dumps(dict(slices=seam_slices,contacts=seam_contacts)),encoding="utf-8")
 print(f"{len(pairs)} shared-cut contacts of at least 40 mm²",flush=True)
 if plan_pins:
     pin_contacts.sort(key=lambda p:(p["a"],p["b"],p["axis"],p["cut"]))

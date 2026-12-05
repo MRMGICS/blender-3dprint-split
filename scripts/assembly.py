@@ -139,6 +139,9 @@ def assembly(args):
             if pins:
                 run("assembly_pin_sites.py")
                 run("assembly_pins.py",True)
+            if not numbered:
+                run("assembly_seam_sites.py")
+                run("assembly_seam_engrave.py",True)
             run("assembly_verify.py",True)
             if numbered:
                 env["LABEL_PIN_ARCHIVE_MODE"]="pack"
@@ -155,19 +158,25 @@ def assembly(args):
                 files.append((work / "pin-report.md", target("-木销验收与装配.md")))
             rows=json.loads((work/"labels.json").read_text(encoding="utf-8"))
             missing_rows=[r for r in rows if r["label_mode"]=="unplaced"]
+            seam_rows=[r for r in rows if r["label_mode"]=="seam_engrave"]
+            inner_count=sum(1 for r in rows if r["label_mode"]=="inner")
             missing_ids=[f'{r["id"]:03d}' for r in missing_rows]
             no_inner_ids=[f'{r["id"]:03d}' for r in missing_rows if r.get("unplaced_reason")=="no_inner_wall"]
             narrow_ids=[f'{r["id"]:03d}' for r in missing_rows if r.get("unplaced_reason")!="no_inner_wall"]
-            large_unmarked=[f'{r["id"]:03d}' for r in rows if not r["adjacent_marks"] and
+            large_unmarked=[f'{r["id"]:03d}' for r in rows if not r["adjacent_marks"] and not r.get("seam_marks") and
                             max(b-a for a,b in zip(r["lo"],r["hi"]))>=args.large_part_mm and r["known_adjacencies"]]
             mark_count=sum(len(r["adjacent_marks"]) for r in rows)
-            print(f"{len(rows)-len(missing_ids)}/{len(rows)} inner part numbers; {mark_count} seam labels.")
+            seam_mark_count=sum(len(r.get("seam_marks",[])) for r in rows)
+            summary=f"{inner_count}/{len(rows)} inner part numbers; {mark_count} inner seam labels"
+            if seam_rows:
+                summary+=f"; {len(seam_rows)}/{len(rows)} seam-engraved parts ({seam_mark_count} seam marks)"
+            print(summary+".")
             if no_inner_ids:
-                print("Solid parts without an inner wall (manual sticker/tag needed): "+", ".join(no_inner_ids))
+                print("Solid parts without safe inner or seam label space (manual sticker/tag needed): "+", ".join(no_inner_ids))
             if narrow_ids:
-                print("Parts with insufficient inner wall space (manual sticker/tag needed): "+", ".join(narrow_ids))
+                print("Parts with insufficient inner/seam label space (manual sticker/tag needed): "+", ".join(narrow_ids))
             if missing_ids and args.strict_labels and not args.allow_unplaced:
-                raise ValueError("Some inner part numbers cannot be placed safely. Re-run without --strict-labels or inspect these parts.")
+                raise ValueError("Some part numbers cannot be placed safely. Re-run without --strict-labels or inspect these parts.")
             if large_unmarked:
                 print("Large parts whose neighbors should be checked against the report: "+", ".join(large_unmarked))
             files.append((work/"assembly.3mf",target(model_suffix)))

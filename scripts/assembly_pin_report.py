@@ -91,19 +91,73 @@ def report(data):
             f"（双侧总孔深 {2*DEPTH:g} mm，请按实配木销预留轴向余量）。"
         )
     unplaced_note = []
+    seam_note = []
+    seam_detail_lines = []
     model_note = []
     labels_path = WORK / "labels.json"
     if labels_path.is_file():
         label_rows = json.loads(labels_path.read_text(encoding="utf-8"))
+        seam_rows = [r for r in label_rows if r.get("label_mode") == "seam_engrave"]
+        if seam_rows:
+            pair_count = sum(sum(1 for m in r.get("seam_marks", []) if m.get("kind") == "pair") for r in seam_rows)
+            self_only_count = sum(sum(1 for m in r.get("seam_marks", []) if m.get("kind") == "self_only") for r in seam_rows)
+            skipped_pairs = sorted({
+                f"{min(r['id'], s['peer']):03d}–{max(r['id'], s['peer']):03d}"
+                for r in seam_rows for s in r.get("skipped_seam_marks", [])
+            })
+            depth_mm = seam_rows[0].get("label_depth_mm", 0.8)
+            line = (
+                f"接缝面阴雕编号（深 {depth_mm:g} mm，大号本件 + 小号邻件，极简纯数字）："
+                f"已自动处理 {len(seam_rows)}/{len(label_rows)} 件无内壁/窄内壁零件，"
+                f"共刻入 {pair_count} 处双号"
+                + (f"、{self_only_count} 处单号保底" if self_only_count else "")
+            )
+            if skipped_pairs:
+                line += f"；以下极窄接缝因放不下最小清晰字号（7.5/4.5 mm）已跳过：{'、'.join(skipped_pairs)}"
+            seam_note = [line + "。", ""]
+            layout_names = {"stacked": "竖排", "side": "横排", "single": "单号保底"}
+            seam_detail_lines = [
+                "", "## 接缝面阴雕编号明细", "",
+                "| 零件 | 已刻接缝数 | 已刻接缝与字号排布 | 跳过窄缝 | 接缝模型代号 |",
+                "|---|---:|---|---|---|",
+            ]
+            for r in seam_rows:
+                marks_desc = []
+                for m in r.get("seam_marks", []):
+                    ly = layout_names.get(m.get("layout"), m.get("layout", ""))
+                    rot = "90°" if m.get("rotated") else ""
+                    if m.get("kind") == "pair":
+                        marks_desc.append(
+                            f"→{m['peer']:03d}（{m['self_height']:g}/{m['peer_height']:g}mm {ly}{rot}）"
+                        )
+                    else:
+                        marks_desc.append(f"单号保底（{m['self_height']:g}mm {rot}）")
+                skips_desc = "、".join(f"{s['peer']:03d}" for s in r.get("skipped_seam_marks", [])) or "无"
+                mm = r.get("model_mark")
+                if mm and mm.get("mode") == "seam_engrave":
+                    mm_desc = f"{mm['text']}（{mm['height']:g}mm，接缝→{mm['peer']:03d}）"
+                else:
+                    mm_desc = "—"
+                seam_detail_lines.append(
+                    f"| {r['id']:03d} | {len(r.get('seam_marks', []))} | {'；'.join(marks_desc) or '—'} | {skips_desc} | {mm_desc} |"
+                )
         unplaced = [f"{r['id']:03d}" for r in label_rows if r.get("label_mode") == "unplaced"]
         if unplaced:
-            unplaced_note = [f"以下零件因实心或内壁过窄未铸入实体本件号（请打印后人工贴标）：{'、'.join(unplaced)}。", ""]
+            unplaced_note = [f"以下零件因实心或内壁/接缝空间均不足未铸入实体本件号（请打印后人工贴标）：{'、'.join(unplaced)}。", ""]
         if MODEL_NAME and any("model_mark" in r for r in label_rows):
             stamped = [r for r in label_rows if r.get("model_mark")]
+            inner_m = [r for r in stamped if r["model_mark"].get("mode", "inner") != "seam_engrave"]
+            seam_m = [r for r in stamped if r["model_mark"].get("mode") == "seam_engrave"]
             skipped = [f"{r['id']:03d}" for r in label_rows if not r.get("model_mark")]
-            line = f"内壁模型代号 `{MODEL_NAME}` 已铸入 {len(stamped)}/{len(label_rows)} 件"
+            parts_desc = []
+            if inner_m:
+                parts_desc.append(f"内壁浮雕 {len(inner_m)} 件")
+            if seam_m:
+                parts_desc.append(f"主接缝面阴雕 {len(seam_m)} 件")
+            mode_str = f"（{'、'.join(parts_desc)}）" if parts_desc else ""
+            line = f"模型代号 `{MODEL_NAME}` 已标注 {len(stamped)}/{len(label_rows)} 件{mode_str}"
             if skipped:
-                line += f"（以下实心/窄壁零件已跳过：{'、'.join(skipped)}）"
+                line += f"（以下零件因空间不足已跳过：{'、'.join(skipped)}）"
             model_note = [line + "。", ""]
     heading = f"# 木销孔验收与装配｜{MODEL_NAME}" if MODEL_NAME else "# 木销孔验收与装配"
     text = [
@@ -113,6 +167,7 @@ def report(data):
         f"孔侧和孔底优先保留 {PREFERRED_WALL:g} mm 余料，允许局部自动使用至少 {MIN_WALL:g} mm 的余料。", "",
         f"共 {len(seams)} 条实际接缝。双销 {count[2]} 条、单销 {count[1]} 条、无销 {count[0]} 条，"
         f"需要 {n} 根木销。", "",
+        *seam_note,
         *unplaced_note,
         *model_note,
         *_fleet_lines(),
@@ -128,6 +183,7 @@ def report(data):
         span = separation(seam)
         status = f"{span:.2f} mm" if span is not None else REASONS[seam["status"]]
         text.append(f"| {name(seam)} | {'XYZ'[seam['axis']]} | {len(holes)} | {centers} | {status} | {walls} |")
+    text.extend(seam_detail_lines)
     text.extend(["", "## 分组装配顺序", "",
                  "先完成小组，再按顺序将移动侧沿所示方向平推到固定侧。"
                  "无销段先临时固定对齐。实际打印后先干装确认孔口、同步插入和贴缝，再做玻璃钢硬化。", "",

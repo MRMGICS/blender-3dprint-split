@@ -56,6 +56,13 @@ for row in rows:
                    for m in sources[peer]["known_adjacencies"]),pid
         assert mark["arrow"][ax]*sign>.23 and (cut-mark["center"][ax])*sign>6,pid
         assert mark["added"]>0,pid
+    for mark in row.get("seam_marks",[]):
+        peer,ax,cut,sign=(mark[k] for k in ("peer","axis","cut","sign"))
+        assert (peer,ax,cut,sign) in keys and peer!=pid,pid
+        assert any(m["peer"]==pid and m["axis"]==ax and m["cut"]==cut and m["sign"]==-sign
+                   for m in sources[peer]["known_adjacencies"]),pid
+        assert abs(mark["center"][ax]-cut)<.01,(pid,"seam mark off cut plane")
+        assert mark["removed_volume_mm3"]>0 and mark["depth_mm"]>0 and mark["self_height"]>0,pid
     objects[pid]=(box,anchor)
 trees={}
 for (a,(ab,aa)),(b,(bb,ba)) in combinations(objects.items(),2):
