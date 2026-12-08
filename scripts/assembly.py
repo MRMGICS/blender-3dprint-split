@@ -70,6 +70,8 @@ def assembly(args):
         if default_font.is_file():
             font=default_font
     dependencies=["numpy","PIL","reportlab","pypdf","pypdfium2"]
+    if not numbered:
+        dependencies.append("scipy")
     if not args.map_only:
         dependencies.append("shapely")
     missing=[m for m in dependencies if importlib.util.find_spec(m) is None]
@@ -107,7 +109,7 @@ def assembly(args):
                      if labeled_mesh else [sys.executable])
             subprocess.run([*runtime,str(SCRIPTS/script)],env=env,check=True)
 
-        targets=["-装配编号图.jpg","-装配编号图-1.jpg","-装配编号图-2.jpg"] if not numbered else []
+        targets=["-装配编号图.jpg"] if not numbered else []
         model_suffix="-带接缝邻件号-木销孔.3mf" if pins else "-带接缝邻件号.3mf"
         if not args.map_only:
             targets.append(model_suffix)
@@ -121,11 +123,10 @@ def assembly(args):
         for suffix in targets:
             if target(suffix).exists():
                 raise ValueError(f"Output already exists: {target(suffix)}")
+        files=[]
         if not numbered:
             run("assembly_map.py")
-        files=[]
-        for image in sorted(work.glob("assembly*.jpg")):
-            files.append((image,target("-装配编号图"+image.stem[len("assembly"):]+".jpg")))
+            files.append((work/"assembly.jpg", target("-装配编号图.jpg")))
         if not args.map_only:
             run("assembly_contacts.py")
             if numbered:

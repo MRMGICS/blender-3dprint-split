@@ -1,9 +1,14 @@
 
 from pathlib import Path
 from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
+import io
 import os
 import numpy as np
 from PIL import Image, ImageDraw
+from pypdfium2 import PdfDocument
+from scipy import ndimage
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.units import mm
@@ -14,7 +19,7 @@ from pypdf import PdfReader
 import re
 
 import math
-from itertools import combinations, product
+from itertools import combinations
 import json
 
 work=Path(os.environ["LABEL_WORK"])
@@ -97,7 +102,6 @@ for _,az,el in views:
 visibility=np.array(measurements)
 best=visibility.max(axis=0)
 visible_zone=best>=60
-missing=np.flatnonzero(~visible_zone)+1
 
 def select_views():
     # Require both an absolute visible patch and a share of that part's best view.
@@ -107,7 +111,7 @@ def select_views():
     clear=(fractions>=.45)&(visibility[:,visible_zone]>=60)
     if not clear.shape[1]:
         return
-    for view_count in range(1,len(views)+1):
+    for view_count in range(1, min(len(views), 6)+1):
         layouts=[]
         for subset in combinations(range(len(views)),view_count):
             shown=clear[list(subset)]
@@ -124,7 +128,7 @@ def select_views():
                 continue
             layouts.append((score-.05*max(map(len,assignments)),list(zip(subset,assignments))))
         for _,assigned in sorted(layouts,key=lambda choice:choice[0],reverse=True)[:4]:
-            yield assigned
+            yield tuple(j for j, _ in assigned)
 
 numbers_font="Helvetica-Bold"
 font_path=os.environ.get("LABEL_FONT")
@@ -153,246 +157,360 @@ def intersection(a,b,c,d):
         return (q[0]-p[0])*(v[1]-p[1])-(q[1]-p[1])*(v[0]-p[0])
     return side(a,b,c)*side(a,b,d)<-1e-6 and side(c,d,a)*side(c,d,b)<-1e-6
 
-def optimize(labels, band_bottom, band_top, spacing):
-    # For nearby tips, try swapping the two lanes when it removes a crossing.
-    labels=sorted(labels,key=lambda t:t["y"])
-    if not labels:
-        return []
-    xbase=labels[0]["knee"]
-    def layout(items):
-        yy=intervals([t["y"] for t in items],band_bottom,band_top,spacing)
-        lines=[((xbase,y),(t["x"],t["y"])) for y,t in zip(yy,items)]
-        crosses=sum(intersection(a,b,c,d) for j,(a,b) in enumerate(lines) for c,d in lines[:j])
-        travel=sum(abs(t["y"]-y) for t,y in zip(items,yy))
-        return (crosses,travel),yy
-    score,_=layout(labels)
-    for _ in range(20):
-        changed=False
-        for j in range(len(labels)-1):
-            alt=labels[:]
-            alt[j],alt[j+1]=alt[j+1],alt[j]
-            next_score,_=layout(alt)
-            if next_score<score:
-                labels,score=alt,next_score
-                changed=True
-        if not changed:
-            break
-    _,locs=layout(labels)
-    return list(zip(labels,locs))
+W, H = landscape(A4)
+XM = YM = 8 * mm
+HEAD = 20
+NUMBER = 11.4
+DARK = .07
+SAMPLE = 4
+code = os.environ.get("LABEL_MODEL_NAME", "").strip()
+if heading_font == "AssemblyCJK":
+    title = f"模型代号：{code}（共 {count} 块）" if code else f"共 {count} 块"
+else:
+    title = f"Model: {code} ({count} parts)" if code else f"{count} parts"
+groups = np.ones(count + 1, dtype=int)
+number_sample = "0" * max(3, len(str(count)))
+marker_sizes = tuple((size, max(8.2, math.hypot(pdfmetrics.stringWidth(number_sample, numbers_font, size)/2, size*.365) + 1.8))
+                     for size in (NUMBER, 10.4, 9.6, 8.8))
 
-def callout_points(mask, ids, px, py, iw, ih, left, right):
-    brackets=[[],[]]
-    ph,pw=mask.shape
-    for pid in ids:
-        yy,xx=np.nonzero(mask==pid)
-        if not len(xx):
-            raise ValueError(f"Part {pid:03d} cannot be located in this view; try a different front azimuth")
-        centroid_x=float(np.median(xx))
-        centroid_y=float(np.median(yy))
-        side=int(centroid_x>pw/2)
-        near_x=np.quantile(xx,.22 if side==0 else .78)
-        idx=np.argmin((xx-near_x)**2+(yy-centroid_y)**2*2.7)
-        x=px+(xx[idx]+.5)*iw/pw
-        y=py+(ph-yy[idx]-.5)*ih/ph
-        kx=left if side==0 else right
-        brackets[side].append(dict(pid=pid,x=x,y=y,knee=kx))
-    return brackets
 
-def draw_panel(c,j,ids,xx,yy,width,height,observed):
-    name,az,el=views[j]
-    font_size=min(18,max(11.4,min(width,height)/22))
-    spacing=font_size*1.35
-    rail=font_size*3.05
-    iw,ih=width-2*rail,height-34
-    px=xx+rail
-    py=yy+5
-    group=uncolored.copy()
-    group[ids]=1
-    model,mask=render(triangles,normals,part_ids,camera(az,el),(int(iw*4),int(ih*4)),group)
-    sides=callout_points(mask,ids,px,py,iw,ih,px-1,px+iw+1)
-    if any(len(labels)>1+int((height-52)/spacing) for labels in sides):
-        return False
-    c.drawImage(ImageReader(model.convert("L")),px,py,iw,ih)
-    first_row=np.flatnonzero(np.any(mask>0,axis=1))[0]
-    model_top=py+ih*(1-first_row/mask.shape[0])
-    c.setFont(heading_font,min(15,font_size))
+@dataclass
+class Patch:
+    pid: int
+    x: np.ndarray
+    y: np.ndarray
+    distance: np.ndarray
+    area: float
+
+    def clear(self, max_area):
+        width = self.distance.max()
+        share = self.area / max_area
+        return (width >= 5.2 or
+                (width >= 2.6 and self.area >= 35 and share >= .23) or
+                (width >= 1.5 and self.area >= 38 and share >= .48))
+
+    def prominence(self):
+        return self.distance.max() * math.sqrt(self.area)
+
+    def circle(self):
+        idx = int(self.distance.argmax())
+        for size, radius in marker_sizes:
+            if self.distance[idx] >= radius + .9:
+                return self.x[idx], self.y[idx], size, radius
+        return None
+
+    def options(self, rail):
+        # Several good landing points give the leader room to avoid circled labels.
+        xx = self.x
+        yy = self.y
+        preferred = np.flatnonzero(self.distance >= max(.45, min(1.8, self.distance.max()*.70)))
+        if not len(preferred):
+            preferred = np.flatnonzero(self.distance == self.distance.max())
+        distance_cost = np.abs(xx[preferred]-rail) - 2.1*self.distance[preferred]
+        result = []
+        for y in np.quantile(yy[preferred], [.05, .15, .25, .40, .50, .60, .75, .85, .95]):
+            idx = preferred[np.argmin(distance_cost + 1.35*np.abs(yy[preferred]-y))]
+            tip = (xx[idx], yy[idx])
+            if tip not in result:
+                result.append(tip)
+        return result
+
+
+def classify(mask, px, py, iw, ih):
+    sx, sy = iw/mask.shape[1], ih/mask.shape[0]
+    for pid, box in enumerate(ndimage.find_objects(mask, max_label=count), 1):
+        if box is None:
+            continue
+        owned = mask[box] == pid
+        iy, ix = np.nonzero(owned)
+        distance = ndimage.distance_transform_edt(np.pad(owned, 1), sampling=(sy, sx))
+        depth = distance[iy+1, ix+1]
+        labels, _ = ndimage.label(owned, structure=np.ones((3,3)))
+        component = labels[iy, ix]
+        areas = np.bincount(component)
+        widths = np.zeros(len(areas))
+        np.maximum.at(widths, component, depth)
+        chosen = int(np.argmax(np.sqrt(areas)*widths))
+        member = component == chosen
+        iy, ix, depth = iy[member], ix[member], depth[member]
+        x = px + (box[1].start + ix + .5)*sx
+        y = py + ih - (box[0].start + iy + .5)*sy
+        yield Patch(pid, x, y, depth, len(ix)*sx*sy)
+
+
+def circle_clearance(start, tip, circle):
+    x, y, _, radius = circle
+    dx, dy = tip[0]-start[0], tip[1]-start[1]
+    fraction = max(0., min(1., ((x-start[0])*dx + (y-start[1])*dy)/max(dx*dx+dy*dy, 1e-12)))
+    return math.hypot(x-start[0]-fraction*dx, y-start[1]-fraction*dy) - radius
+
+
+class LeaderLayoutFull(ValueError):
+    pass
+
+
+def leader_layout(patches, circles, xx, yy, width, height, px, iw):
+    rails = (px-1, px+iw+1)
+    band_bottom = yy+13
+    band_top = yy+height-31
+    spacing = (NUMBER+1.4)
+    capacity = 1+int((band_top-band_bottom)/spacing)
+    brackets = [[], []]
+    by_side = {}
+    for patch in patches:
+        options = [patch.options(rail) for rail in rails]
+        middle = float(np.median(patch.y))
+        costs = [min(abs(tip[0]-rail) + .45*abs(tip[1]-middle)
+                     + 108*sum(circle_clearance((rail, tip[1]), tip, ring)<1.3 for ring in circles.values())
+                     for tip in possibilities)
+                 for rail, possibilities in zip(rails, options)]
+        by_side[patch.pid] = (costs, options, middle)
+    for pid, (costs, options, middle) in sorted(by_side.items(), key=lambda pair: -abs(pair[1][0][1]-pair[1][0][0])):
+        eligible = [side for side in range(2) if len(brackets[side]) < capacity]
+        if not eligible:
+            raise LeaderLayoutFull("Too many leaders for this layout")
+        side = min(eligible, key=costs.__getitem__)
+        brackets[side].append((pid, options[side], middle))
+
+    rendered = []
+    # Assign ordered slots. Optimize the tip within the actual visible region for each slot.
+    for side, labels in enumerate(brackets):
+        rail = rails[side]
+        labels.sort(key=lambda label: label[2])
+        slots = intervals([middle for _,_,middle in labels], band_bottom, band_top, spacing)
+        edge = xx+8 if side==0 else xx+width-8
+        for index, ((pid, options, middle), y) in enumerate(zip(labels, slots)):
+            lower = band_bottom if index == 0 else rendered[-1][0][1]+spacing
+            upper = band_top if index+1 == len(slots) else slots[index+1]-spacing
+            candidates = {float(y)}
+            if upper-lower > .2:
+                candidates.update(np.linspace(lower,upper,7))
+                candidates.update(tip[1] for tip in options if lower <= tip[1] <= upper)
+
+            def rank(choice):
+                start, tip = choice
+                overlaps = sum(circle_clearance(start, tip, ring)<1.3 for ring in circles.values())
+                crossings = sum(intersection(start, tip, existing[0], existing[1]) for existing in rendered)
+                travel = abs(tip[0]-rail)+1.8*abs(tip[1]-start[1])+.75*abs(start[1]-middle)
+                return (overlaps, crossings, travel)
+
+            start, tip = min((((rail, yy), tip) for yy in sorted(candidates) for tip in options), key=rank)
+            span = pdfmetrics.stringWidth(f"{pid:03d}", numbers_font, NUMBER)+4
+            end = edge+span if side==0 else edge-span
+            rendered.append((start, tip, pid, edge, end))
+    return rendered
+
+
+def shift_covered_circles(circles, patches, leaders):
+    segments = [(np.array(start), np.array(tip)) for start,tip,_,_,_ in leaders]
+    for patch in patches:
+        ring = circles.get(patch.pid)
+        if ring is None or not any(circle_clearance(start,tip,ring)<1.3 for start,tip in segments):
+            continue
+        x,y,size,radius = ring
+        fits = patch.distance >= radius+.9
+        positions = np.column_stack((patch.x[fits],patch.y[fits]))
+        clear = np.ones(len(positions), dtype=bool)
+        for start,tip in segments:
+            direction = tip-start
+            length2 = np.dot(direction,direction)
+            fraction = np.clip((positions-start)@direction/max(length2,1e-12), 0, 1)
+            distances2 = np.sum((positions-start-fraction[:,None]*direction)**2, axis=1)
+            clear &= distances2 >= (radius+1.35)**2
+        positions = positions[clear]
+        if len(positions):
+            cx,cy = positions[np.argmin(np.sum((positions-[x,y])**2,axis=1))]
+            circles[patch.pid] = (cx,cy,size,radius)
+
+
+@lru_cache(maxsize=6)
+def panel_data(j, iw, ih):
+    _, az, el = views[j]
+    return render(triangles, normals, part_ids, camera(az,el), (int(iw*SAMPLE), int(ih*SAMPLE)), groups)
+
+
+def prepare_panel(j, xx, yy, width, height):
+    rail = max(33.5, pdfmetrics.stringWidth(number_sample, numbers_font, NUMBER)+19)
+    iw, ih = width-2*rail, height-32
+    px, py = xx+rail, yy+5
+    model, mask = panel_data(j, iw, ih)
+    return model, mask, (px, py, iw, ih), list(classify(mask, px, py, iw, ih))
+
+
+def draw_panel(c, j, xx, yy, width, height, panel, patches):
+    name = views[j][0]
+    model, mask, (px, py, iw, ih), _ = panel
+    active = np.zeros(count+1, dtype=bool)
+    active[0] = True
+    active[[patch.pid for patch in patches]] = True
+    visible = np.asarray(model.convert("L"))
+    pale = np.minimum(247, (visible.astype(np.uint16)*244+95)//191)
+    picture = Image.fromarray(np.where(active[mask], visible, pale).astype(np.uint8))
+    c.drawImage(ImageReader(picture), px, py, iw, ih)
+    first_row = np.flatnonzero(np.any(mask>0, axis=1))[0]
+    top = py+ih*(1-first_row/mask.shape[0])
+    c.setFont(heading_font, 13)
     c.setFillGray(.13)
-    c.drawCentredString(xx+width/2,min(yy+height-15,model_top+13),name)
-    rendered=[]
-    for side,labels in enumerate(sides):
-        for t,y in optimize(labels,yy+13,yy+height-39,spacing):
-            edge=xx+9 if side==0 else xx+width-9
-            label_width=pdfmetrics.stringWidth(f'{t["pid"]:03d}',numbers_font,font_size)
-            end=edge+label_width+5 if side==0 else edge-label_width-5
-            rendered.append((t,y,edge,end))
-    for tone,stroke in ((1,1.75),(.18,.63)):
-        c.setStrokeGray(tone)
-        c.setLineWidth(stroke)
-        for t,y,edge,end in rendered:
-            path=c.beginPath()
-            path.moveTo(end,y)
-            path.lineTo(t["knee"],y)
-            path.lineTo(t["x"],t["y"])
-            c.drawPath(path)
-    for t,y,edge,end in rendered:
-        c.setFillGray(.09)
-        c.setStrokeGray(1)
-        c.setLineWidth(.5)
-        c.circle(t["x"],t["y"],1.35,stroke=1,fill=1)
-        c.setFont(numbers_font,font_size)
-        c.setFillGray(0)
-        num=f'{t["pid"]:03d}'
-        if edge<end:
-            c.drawString(edge,y-font_size*.345,num)
+    c.drawCentredString(xx+width/2, min(yy+height-14, top+10), name)
+    circles = {}
+    fallback = []
+    for patch in patches:
+        circle = patch.circle()
+        if circle:
+            circles[patch.pid] = circle
         else:
-            c.drawRightString(edge,y-font_size*.345,num)
-        observed.append(t["pid"])
-    return True
+            fallback.append(patch)
+    leaders = leader_layout(fallback, circles, xx, yy, width, height, px, iw)
+    shift_covered_circles(circles, patches, leaders)
+    marked = list(circles) + [pid for _, _, pid, _, _ in leaders]
+    assert sorted(marked) == sorted(patch.pid for patch in patches)
+    for p, q in combinations(circles.values(), 2):
+        assert math.hypot(p[0]-q[0], p[1]-q[1]) > p[3]+q[3], (p, q)
+
+    # Leaders may cross shell surfaces. Break them underneath unrelated circled labels.
+    c.saveState()
+    clip = c.beginPath()
+    clip.rect(xx, yy, width, height)
+    for x,y,_,radius in circles.values():
+        clip.circle(x, y, radius+1.25)
+    c.clipPath(clip, stroke=0, fill=0, fillMode=0)
+    for gray, stroke in ((1,1.75), (.14,.64)):
+        c.setStrokeGray(gray)
+        c.setLineWidth(stroke)
+        for (rail_x,y), (tip_x,tip_y), _, _, end in leaders:
+            path = c.beginPath()
+            path.moveTo(end,y)
+            path.lineTo(rail_x,y)
+            path.lineTo(tip_x,tip_y)
+            c.drawPath(path)
+    c.restoreState()
+    c.setFont(numbers_font, NUMBER)
+    c.setFillGray(DARK)
+    c.setStrokeGray(1)
+    c.setLineWidth(.5)
+    for (_,y), (tip_x,tip_y), pid, edge, end in leaders:
+        c.circle(tip_x,tip_y,1.23,stroke=1,fill=1)
+        draw_number = c.drawString if edge<end else c.drawRightString
+        draw_number(edge, y-NUMBER*.35, f"{pid:03d}")
+    c.setStrokeGray(0)
+    c.setFillGray(0)
+    c.setLineWidth(.9)
+    for pid,(x,y,size,radius) in circles.items():
+        c.circle(x,y,radius,stroke=1,fill=0)
+        c.setFont(numbers_font, size)
+        c.drawCentredString(x,y-size*.35,f"{pid:03d}")
+    report = {"view": name, "circle": sorted(circles), "leader": sorted(p.pid for p in fallback),
+              "leader_circle_crossings": sum(
+                  circle_clearance(start, tip, ring)<1.3
+                  for start,tip,_,_,_ in leaders for ring in circles.values())}
+    return report
 
 
-W,H=landscape(A4)
-XM=YM=8*mm
-MODEL_NAME=os.environ.get("LABEL_MODEL_NAME","").strip()
-HEAD=20 if MODEL_NAME else 0
+def draw_header(c):
+    c.setFont(heading_font, 12.5)
+    c.setFillGray(.1)
+    c.drawString(XM, H-YM-13, title)
+    c.setStrokeGray(.82)
+    c.setLineWidth(.5)
+    c.line(XM, H-YM-HEAD+3, W-XM, H-YM-HEAD+3)
 
 
-def page_shapes(n):
-    shapes=[]
-    for columns in range(1,n+1):
-        lines=math.ceil(n/columns)
-        w,h=(W-2*XM)/columns,(H-2*YM-HEAD)/lines
-        if w>=180 and h>=155:
-            # Favor the layout that leaves the largest usable square for each model.
-            shapes.append((min(w-80,h-34),columns,lines))
-    return sorted(shapes,reverse=True)
+def make_page(panels, columns):
+    stream = io.BytesIO()
+    c = Canvas(stream, pagesize=(W,H), pageCompression=1)
+    draw_header(c)
+    lines = math.ceil(len(panels)/columns)
+    w,h = (W-2*XM)/columns,(H-2*YM-HEAD)/lines
+    geometry = []
+    for i,j in enumerate(panels):
+        line,col = divmod(i, columns)
+        row_count = min(columns, len(panels)-line*columns)
+        x = XM+(col+(columns-row_count)/2)*w
+        y = H-YM-HEAD-(line+1)*h
+        geometry.append((j,x,y,col,row_count,line,prepare_panel(j,x,y,w,h)))
 
+    max_area = {}
+    best = {}
+    for j,*_,panel in geometry:
+        for patch in panel[-1]:
+            max_area[patch.pid] = max(max_area.get(patch.pid, 0.), patch.area)
+            quality = patch.prominence()
+            if patch.pid not in best or quality > best[patch.pid][0]:
+                best[patch.pid] = (quality, j)
+    clear_ids = {
+        patch.pid for *_,panel in geometry for patch in panel[-1]
+        if patch.clear(max_area[patch.pid]) or patch.circle()
+    }
 
-def draw_views(c,assigned,shape,observed):
-    _,columns,lines=shape
-    w,h=(W-2*XM)/columns,(H-2*YM-HEAD)/lines
-    for i,(j,ids) in enumerate(assigned):
-        line,col=divmod(i,columns)
-        in_row=min(columns,len(assigned)-line*columns)
-        x=XM+(col+(columns-in_row)/2)*w
-        y=H-YM-HEAD-(line+1)*h
-        if not draw_panel(c,j,ids,x,y,w,h,observed):
-            return False
+    audit = []
+    for j,x,y,col,row_count,line,panel in geometry:
+        patches = [p for p in panel[-1] if p.clear(max_area[p.pid]) or p.circle()
+                   or (p.pid not in clear_ids and best[p.pid][1] == j)]
+        audit.append(draw_panel(c,j,x,y,w,h,panel,patches))
         c.setStrokeGray(.84)
         c.setLineWidth(.4)
-        if col<in_row-1:
+        if col<row_count-1:
             c.line(x+w,y+11,x+w,y+h-11)
         if line<lines-1:
             c.line(x+5,y,x+w-5,y)
-    return True
-
-
-def draw_details(c,observed):
-    columns=min(6,max(1,math.ceil(math.sqrt(len(missing)*W/H))))
-    lines=math.ceil(len(missing)/columns)
-    w,h=(W-2*XM)/columns,(H-2*YM-HEAD)/lines
-    if h<83:
-        raise ValueError("Too many hidden parts for a readable detail sheet, choose additional views manually")
-    for i,pid in enumerate(missing):
-        x=XM+(i%columns)*w
-        y=H-YM-HEAD-(i//columns+1)*h
-        j=int(np.argmax(visibility[:,pid-1]))
-        _,az,el=views[j]
-        keep=part_ids==pid
-        picture,_=render(triangles[keep],normals[keep],part_ids[keep],camera(az,el),
-                         (int((w-14)*4),int((h-28)*4)),uncolored)
-        c.drawImage(ImageReader(picture.convert("L")),x+7,y+3,w-14,h-28)
-        c.setFillGray(0)
-        c.setFont(numbers_font,min(18,max(11.4,h/15)))
-        c.drawCentredString(x+w/2,y+h-17,f"{pid:03d}")
-        observed.append(pid)
-
-
-def draw_header(c,page_no,total_pages):
-    if not MODEL_NAME:
-        return
-    c.setFont(heading_font,12.5)
-    c.setFillGray(.1)
-    label=f"模型代号：{MODEL_NAME}" if heading_font=="AssemblyCJK" else f"Model: {MODEL_NAME}"
-    c.drawString(XM,H-YM-13,label)
-    if total_pages>1:
-        page_label=f"第 {page_no}/{total_pages} 页" if heading_font=="AssemblyCJK" else f"Page {page_no}/{total_pages}"
-        c.drawRightString(W-XM,H-YM-13,page_label)
-    c.setStrokeGray(.82)
-    c.setLineWidth(.5)
-    c.line(XM,H-YM-HEAD+3,W-XM,H-YM-HEAD+3)
-
-
-def render_pages(output,pages,shapes):
-    c=Canvas(str(output),pagesize=(W,H),pageCompression=1)
-    observed=[]
-    total_pages=len(pages)+(1 if len(missing) else 0)
-    page_no=1
-    for assigned,shape in zip(pages,shapes):
-        draw_header(c,page_no,total_pages)
-        if not draw_views(c,assigned,shape,observed):
-            return False
-        c.showPage()
-        page_no+=1
-    if len(missing):
-        draw_header(c,page_no,total_pages)
-        draw_details(c,observed)
-        c.showPage()
+    c.showPage()
     c.save()
-    assert sorted(observed)==list(range(1,count+1))
-    return True
+    return stream.getvalue(), audit
 
 
-pdf=work/"assembly-a4.pdf"
-
-def choose_layout():
-    if not np.any(visible_zone):
-        return render_pages(pdf,[],[])
-    candidates=[]
-    for assigned in select_views():
-        candidates.append(assigned)
-        options=page_shapes(len(assigned))
-        if not options:
+def choose_page():
+    required = set(range(1,count+1))
+    best = None
+    missing_ids = sorted(required)
+    for angles in select_views():
+        if best and len(angles) > best[0][0]:
             break
-        for shape in options:
-            if render_pages(pdf,(assigned,),(shape,)):
-                print("Selected views:",[(views[j][0],len(ids)) for j,ids in assigned],flush=True)
-                return True
-    if not len(missing):
-        for assigned in candidates:
-            if len(assigned)<2:
+        for columns in range(1, len(angles)+1):
+            rows = math.ceil(len(angles)/columns)
+            if (W-2*XM)/columns < 180 or (H-2*YM-HEAD)/rows < 155:
                 continue
-            mid=(len(assigned)+1)//2
-            pages=(assigned[:mid],assigned[mid:])
-            for shapes in product(*(page_shapes(len(items)) for items in pages)):
-                if render_pages(pdf,pages,shapes):
-                    print("Selected views:",[(views[j][0],len(ids)) for j,ids in assigned],flush=True)
-                    return True
-
-    return False
-
-if not choose_layout():
-    raise ValueError("Labels need more space: try another orientation or prepare a detail view")
-from pypdfium2 import PdfDocument
-reader=PdfReader(pdf)
-assert 1<=len(reader.pages)<=2
-page_texts=[]
-for p in reader.pages:
-    txt=p.extract_text()
-    if MODEL_NAME:
-        txt=txt.replace(f"模型代号：{MODEL_NAME}","").replace(f"Model: {MODEL_NAME}","")
-    page_texts.append(txt)
-nums=re.findall(r"(?<!\d)\d{3,}(?!\d)"," ".join(page_texts))
-assert Counter(nums)==Counter(f"{i:03d}" for i in range(1,count+1))
-proof=PdfDocument(pdf)
-for idx in range(len(proof)):
-    page=proof[idx]
-    image=page.render(scale=300/72).to_pil().convert("L")
-    assert image.size==(3508,2481)
-    name="assembly.jpg" if len(proof)==1 else f"assembly-{idx+1}.jpg"
-    image.save(work/name,"JPEG",dpi=(300,300),quality=97,optimize=True)
-    with Image.open(work/name) as exported:
-        exported.load()
-        assert exported.size==image.size and exported.mode=="L" and exported.info["dpi"]==(300,300)
-print(f"{count} unique labels across {len(proof)} A4 JPG page(s)",flush=True)
+            try:
+                data, audit = make_page(angles, columns)
+            except LeaderLayoutFull:
+                continue
+            placements = Counter(pid for view in audit for style in ("circle","leader") for pid in view[style])
+            absent = sorted(required - placements.keys())
+            if absent:
+                if len(absent) < len(missing_ids):
+                    missing_ids = absent
+                continue
+            circles = sum(len(view["circle"]) for view in audit)
+            leaders = sum(len(view["leader"]) for view in audit)
+            crossings = sum(view["leader_circle_crossings"] for view in audit)
+            score = (len(angles), crossings, -circles, leaders)
+            if best is None or score < best[0]:
+                best = score,data,audit,placements
+    if best is None:
+        detail = "" if len(missing_ids) == count else " Check parts " + ", ".join(f"{pid:03d}" for pid in missing_ids) + "."
+        raise ValueError("Could not fit a complete readable assembly map on one A4 page. "
+                         "Try a different --front-azimuth or review the layout with the user." + detail)
+    return best[1:]
 
 
+pdf, audit, expected = choose_page()
+reader = PdfReader(io.BytesIO(pdf))
+assert len(reader.pages) == 1
+page = reader.pages[0]
+assert title in page.extract_text()
+found = Counter(
+    int(str(operands[0]))
+    for operands, operation in page.get_contents().operations
+    if operation == b"Tj" and re.fullmatch(r"\d{3,}", str(operands[0]))
+)
+assert found == expected, (found-expected, expected-found)
+proof = PdfDocument(pdf)
+image = proof[0].render(scale=300/72).to_pil().convert("L")
+assert image.size == (3508,2481)
+output = work/"assembly.jpg"
+image.save(output,"JPEG",dpi=(300,300),quality=97,optimize=True)
+with Image.open(output) as exported:
+    exported.load()
+    assert exported.size == image.size and exported.mode == "L" and exported.info["dpi"] == (300,300)
+print(f"{count} distinct part IDs on one A4 page: {sum(expected.values())} labels", flush=True)
+for view in audit:
+    print(f'{view["view"]}: {len(view["circle"])} circles, {len(view["leader"])} leaders', flush=True)
